@@ -37,7 +37,7 @@ export const elevatorApi = {
     const res = await fetch(`${API_BASE_URL}/request`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ src_floor: srcFloor, dst_floor: dstFloor }),
+      body: JSON.stringify({ src_floor: srcFloor, dst_floor: dstFloor, distinct: true }),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}: Failed to submit request`);
     return await res.json();

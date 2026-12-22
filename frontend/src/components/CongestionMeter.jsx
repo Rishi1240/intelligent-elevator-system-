@@ -3,7 +3,7 @@ import React from 'react';
 /**
  * CongestionMeter Component
  * Visualizes predicted congestion level from LSTM on a 0-100% scale.
- * Shows the 40% Demand-Aware Predictive Positioning threshold,
+ * Shows the 55% Demand-Aware Predictive Positioning threshold,
  * per-floor demand predictions (compact heatmap bar chart),
  * highest-demand floor highlight, and active controller status with allocations.
  */
@@ -26,7 +26,7 @@ export default function CongestionMeter({
 
   let barColor = '#10b981'; // Green (< 25%)
   let label = 'Low Congestion (Normal)';
-  if (percentage >= thresholdPct) {
+  if (congestionLevel >= highThreshold) {
     barColor = '#ef4444'; // Red (>= threshold)
     label = `High Congestion (≥${thresholdPct}% Peak Rush)`;
   } else if (percentage >= 25) {
@@ -49,7 +49,7 @@ export default function CongestionMeter({
   const demands = floorDemandT5.length > 0 ? floorDemandT5 : [];
   const maxDemand = demands.length > 0 ? Math.max(...demands) : 0;
   const peakFloorIdx = demands.length > 0 ? demands.indexOf(maxDemand) : -1;
-  const peakFloor = peakFloorIdx >= 0 ? peakFloorIdx + 1 : null;
+  const peakFloor = peakFloorIdx >= 0 && maxDemand > 0 ? peakFloorIdx + 1 : null;
 
   // Build allocation map: floor -> [elevator_ids]
   const allocationMap = {};
@@ -198,7 +198,7 @@ export default function CongestionMeter({
         }}
       >
         <span>0% (Idle)</span>
-        <span>30% (Moderate)</span>
+        <span>25% (Moderate)</span>
         <span style={{ color: '#ef4444', fontWeight: '700' }}>▲ {thresholdPct}% Pre-Positioning Trigger</span>
         <span>100% (Saturated)</span>
       </div>
@@ -211,10 +211,13 @@ export default function CongestionMeter({
           </div>
 
           {/* Compact bar chart */}
-          <div style={{ display: 'flex', gap: '3px', alignItems: 'flex-end', height: '60px' }}>
+          <div style={{ display: 'flex', gap: '3px', alignItems: 'flex-end', minHeight: '96px' }}>
             {demands.map((dem, idx) => {
-              const isPeak = idx === peakFloorIdx && dem > 0;
-              const barHeight = maxDemand > 0 ? Math.max(4, (dem / maxDemand) * 56) : 4;
+              const isPeak = idx === peakFloorIdx
+                && dem >= 1
+                && congestionLevel >= highThreshold;
+              const demandScale = Math.max(20, maxDemand);
+              const barHeight = Math.max(4, (dem / demandScale) * 56);
               const floorNum = idx + 1;
               const allocatedLifts = allocationMap[floorNum] || [];
 

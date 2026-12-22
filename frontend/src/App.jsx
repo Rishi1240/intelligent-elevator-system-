@@ -148,18 +148,22 @@ export default function App() {
     return () => clearInterval(id);
   }, [fetchState]);
 
-  // Trigger sim steps when running (steps faster at 1.5s during emergency for responsiveness)
+  // Poll for motion ticks; backend clock enforces one simulated second per tick.
   useEffect(() => {
     if (!isRunning) return;
-    const intervalMs = (activeEmergencies.length > 0 || currentEmergency) ? 1500 : 3000;
+    let busy = false;
+    let stopped = false;
     const id = setInterval(async () => {
+      if (busy || stopped) return;
+      busy = true;
       try {
         const res = await elevatorApi.stepSimulation();
-        if (res?.state) applyState(res.state);
+        if (!stopped && res?.state) applyState(res.state);
       } catch { /* backend offline */ }
-    }, intervalMs);
-    return () => clearInterval(id);
-  }, [isRunning, activeEmergencies.length, currentEmergency]);
+      finally { busy = false; }
+    }, 200);
+    return () => { stopped = true; clearInterval(id); };
+  }, [isRunning]);
 
   // ── handlers ──────────────────────────────────────────────────────────────
   const handleToggleRunning = async () => {
@@ -190,7 +194,7 @@ export default function App() {
       setIsRunning(true);
     } catch (err) {
       addLog(`Dispatch error: ${err.message}`);
-      setPendingRequests((p) => p + 1);
+
     }
   };
 

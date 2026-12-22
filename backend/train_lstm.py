@@ -1,10 +1,10 @@
 """
 Training Script for Multi-Output Elevator LSTM.
-Uses training_data_future_5min.csv with genuine 5-minute-ahead targets.
+Uses training_data_time_aware_v2.csv with genuine 5-minute-ahead targets.
 
 Saves:
-  saved_model/lstm_weights.keras  – full Keras model (architecture + weights)
-  saved_model/scaler.pkl          – StandardScaler fitted on training split only
+  saved_model/calendar_lstm.keras  – full Keras model (architecture + weights)
+  saved_model/calendar_scaler.pkl          – StandardScaler fitted on training split only
 
 Evaluation:
   Reports MAE and RMSE for congestion and per-floor demand on test set.
@@ -29,9 +29,9 @@ from lstm_model    import LSTMModel
 from data_processor import DataProcessor
 
 # ── paths ─────────────────────────────────────────────────────────────────────
-DEFAULT_CSV   = os.path.join(CURRENT_DIR, "training_data_future_5min.csv")
-MODEL_SAVE    = os.path.join(CURRENT_DIR, "saved_model", "lstm_weights.keras")
-SCALER_SAVE   = os.path.join(CURRENT_DIR, "saved_model", "scaler.pkl")
+DEFAULT_CSV = os.path.join(CURRENT_DIR, "training_data_time_aware_v2.csv")
+MODEL_SAVE    = os.path.join(CURRENT_DIR, "saved_model", "calendar_lstm.keras")
+SCALER_SAVE   = os.path.join(CURRENT_DIR, "saved_model", "calendar_scaler.pkl")
 
 
 def _rmse(y_true, y_pred) -> float:
@@ -67,7 +67,9 @@ def run_training(
             )
 
     print(f"[Train] Loading dataset: {csv_path}")
-    processor = DataProcessor()
+    import tensorflow as tf
+    tf.keras.utils.set_random_seed(42)
+    processor = DataProcessor(feature_columns=["hour", "minute", "day_of_week"])
     df        = processor.load_csv(csv_path)
     print(f"[Train] Rows: {len(df)}  Columns: {list(df.columns[:6])} ...")
 
@@ -78,30 +80,23 @@ def run_training(
         raise ValueError(f"Dataset missing required columns: {missing}")
 
     # ── 2. Preprocess ─────────────────────────────────────────────────────────
-    print("[Train] Preprocessing features (StandardScaler on training split)...")
-    # We preprocess ALL rows here then scaler is re-fitted on train split only.
-    # Temporarily do full fit to get arrays, then re-fit scaler on train rows.
-    X_scaled, y_cong, y_demand = processor.preprocess(df)
+    print("[Train] Preprocessing features (StandardScaler fitted strictly on 70% train split)...")
+    X_scaled, y_cong, y_demand = processor.preprocess(df, fit_train_frac=0.70)
     print(f"[Train] Feature matrix: {X_scaled.shape}  |  "
           f"Congestion targets: {y_cong.shape}  |  "
           f"Demand targets: {y_demand.shape}")
 
     # ── 3. Sequence generation ────────────────────────────────────────────────
     print(f"[Train] Creating sliding sequences (window={seq_len})...")
-    X_seq, y_cong_seq, y_demand_seq = processor.create_sequences(
-        X_scaled, y_cong, y_demand, seq_len=seq_len
-    )
-    print(f"[Train] Sequences: {X_seq.shape}  y_cong: {y_cong_seq.shape}  y_demand: {y_demand_seq.shape}")
-
-    # ── 4. Chronological split ────────────────────────────────────────────────
-    (X_tr, X_val, X_te,
-     yc_tr, yc_val, yc_te,
-     yd_tr, yd_val, yd_te) = processor.chronological_split(X_seq, y_cong_seq, y_demand_seq)
+    # Split raw rows before windowing; purge five target minutes at boundaries.
+    n = len(X_scaled)
+    t1, t2 = int(n * .70), int(n * .85)
+    def partition(start, end):
+        return processor.create_sequences(X_scaled[start:end], y_cong[start:end], y_demand[start:end], seq_len=seq_len)
+    X_tr, yc_tr, yd_tr = partition(0, t1-5)
+    X_val, yc_val, yd_val = partition(t1, t2-5)
+    X_te, yc_te, yd_te = partition(t2, n)
     print(f"[Train] Split – train: {len(X_tr)}  val: {len(X_val)}  test: {len(X_te)}")
-
-    # Re-fit scaler strictly on training rows (no val/test leakage)
-    n_train_raw = int(len(X_scaled) * 0.70)
-    processor.scaler.fit(X_scaled[:n_train_raw])
 
     # ── 5. Build and train model ──────────────────────────────────────────────
     num_features = X_tr.shape[2]
@@ -111,6 +106,7 @@ def run_training(
         hidden_units=64,
         num_floors=10,
     )
+    os.makedirs(os.path.dirname(model_save_path), exist_ok=True)
     model.build_model()
     print(f"[Train] Model built: input=({seq_len},{num_features}) | "
           f"outputs=[congestion(1), demand(10)]")
@@ -122,7 +118,7 @@ def run_training(
         epochs=epochs,
         batch_size=batch_size,
         validation_data=(X_val, yc_val, yd_val),
-        checkpoint_path=model_save_path,
+        checkpoint_path=None,
     )
     elapsed = time.time() - t0
     print(f"[Train] Training completed in {elapsed:.1f}s")

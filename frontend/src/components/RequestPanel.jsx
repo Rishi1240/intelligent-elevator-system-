@@ -29,7 +29,7 @@ export default function RequestPanel({
   const [resolvingEmergency, setResolvingEmergency] = useState(false);
 
   // Debounce refs to prevent accidental duplicate rapid clicks
-  const lastSubmitTimeRef = useRef(0);
+  const requestInFlight = useRef(false);
   const lastEmgSubmitTimeRef = useRef(0);
 
   // Derive a display-friendly seconds value from the ms countdown
@@ -47,11 +47,8 @@ export default function RequestPanel({
       return;
     }
 
-    const now = Date.now();
-    if (now - lastSubmitTimeRef.current < 600) {
-      return; // Debounce rapid clicks
-    }
-    lastSubmitTimeRef.current = now;
+    if (requestInFlight.current) return;
+    requestInFlight.current = true;
 
     setSubmitting(true);
     try {
@@ -60,6 +57,7 @@ export default function RequestPanel({
       console.error('Failed to dispatch passenger request:', error);
       alert('Failed to dispatch request. Please try again.');
     } finally {
+      requestInFlight.current = false;
       setSubmitting(false);
     }
   };

@@ -43,7 +43,7 @@ class PredictivePositioner:
         release_threshold: float = 0.45,
         confirmation_cycles_required: int = 2,
         min_demand_threshold: float = 1.0,
-        service_capacity_per_elevator: float = 4.0,
+        service_capacity_per_elevator: Optional[float] = None,
         target_reposition_count: int = 3,
         reposition_cooldown_secs: float = 60.0,
         target_change_confirmation_cycles: int = 2,
@@ -53,7 +53,8 @@ class PredictivePositioner:
         self.release_threshold = float(release_threshold)
         self.confirmation_cycles_required = int(confirmation_cycles_required)
         self.min_demand_threshold = float(min_demand_threshold)
-        self.service_capacity_per_elevator = float(service_capacity_per_elevator)
+        self.service_capacity_per_elevator = service_capacity_per_elevator
+        self._last_prediction_id = None
         self.target_reposition_count = int(target_reposition_count)
         self.reposition_cooldown_secs = float(reposition_cooldown_secs)
         self.target_change_confirmation_cycles = int(target_change_confirmation_cycles)
@@ -84,6 +85,7 @@ class PredictivePositioner:
 
     def reset(self):
         """Resets all internal positioning state."""
+        self._last_prediction_id = None
         self.consecutive_high_count = 0
         self.active_target_floor = None
         self.active_target_demand = 0.0
@@ -166,6 +168,7 @@ class PredictivePositioner:
         current_time: Optional[float] = None,
         model_loaded: bool = True,
         trigger_event: str = "periodic",
+        prediction_id=None,
     ) -> Tuple[bool, str, List[dict]]:
         """
         Evaluates current prediction against demand-aware positioning rules.
@@ -175,11 +178,19 @@ class PredictivePositioner:
             (activated: bool, reason: str, actions: list of {elevator_id, target_floor, reason, ...})
         """
         now = time.monotonic() if current_time is None else current_time
+        capacity = float(self.service_capacity_per_elevator or getattr(env, "capacity", 8))
         num_floors = getattr(env, "num_floors", 10)
         num_elevators = getattr(env, "num_elevators", 3)
 
         # ── 1. Model Validity & Floor Demand Check ────────────────────────────
         if not model_loaded:
+            for e in list(self.assigned_elevators):
+                if e not in locked_elevator_ids and not env.elevator_passengers[e] and not any(r.get("assigned_to") == e for r in env.pending_requests):
+                    if env.committed_targets[e] == self.assigned_elevators[e]:
+                        env.committed_targets[e] = None
+                    if env.assigned_stops[e] == [self.assigned_elevators[e]]:
+                        env.assigned_stops[e] = []
+                self.cancel_assignment(e)
             self.status = "unavailable"
             self.status_reason = "Model is not successfully loaded – predictive positioning disabled"
             self.consecutive_high_count = 0
@@ -225,6 +236,9 @@ class PredictivePositioner:
         is_high = congestion_t5 >= self.high_congestion_threshold
         # Identify intra-step events that occur inside an ongoing dispatch step
         is_intra_step = trigger_event in ("elevator_idle_or_arrival", "batch_dispatched")
+        if prediction_id is not None:
+            is_intra_step = prediction_id == self._last_prediction_id
+            self._last_prediction_id = prediction_id
 
         if not is_high:
             if congestion_t5 <= self.release_threshold:
@@ -377,7 +391,7 @@ class PredictivePositioner:
                 if tgt == f and e in eligible_elevators
             ]
 
-            covered_capacity = len(stationed + en_route) * self.service_capacity_per_elevator
+            covered_capacity = len(stationed + en_route) * capacity
             unmet = max(0.0, dem - covered_capacity)
             unmet_demands[f] = unmet
 
@@ -431,117 +445,47 @@ class PredictivePositioner:
         # - It is not already en-route to a preserved predictive target
         # - It is not in repositioning cooldown (unless target change is confirmed and advantageous)
         # - If stationed at floor P, it is NOT needed to cover floor P's own demand
-        candidates: List[int] = []
-        for e in eligible_elevators:
-            if e in preserved_elevators:
-                continue
-
-            pos = env.elevator_positions[e]
-            pos_demand = floor_demand_t5[pos - 1] if 1 <= pos <= len(floor_demand_t5) else 0.0
-
-            # Check if this elevator is needed at its current floor
-            at_pos = [
-                x for x in eligible_elevators
-                if env.elevator_positions[x] == pos and x not in self.assigned_elevators
-            ]
-            needed_at_pos = math.ceil(pos_demand / self.service_capacity_per_elevator) if pos_demand >= self.min_demand_threshold else 0
-
-            if len(at_pos) > needed_at_pos or pos_demand < self.min_demand_threshold:
-                # Elevator is not strictly needed where it is stationed
-                # Cooldown check: if cooldown is active, only move if demand elsewhere is materially greater
-                if now < self.cooldown_expiry.get(e, 0.0):
-                    # Check if there is high unmet demand elsewhere that justifies breaking cooldown
-                    max_unmet = max(unmet_demands.values()) if unmet_demands else 0.0
-                    if max_unmet < self.service_capacity_per_elevator * 1.5:
-                        continue  # Respect cooldown for moderate demand
-                candidates.append(e)
-
-        # ── 9. Operational Availability Constraint ────────────────────────────
-        # "Keep at least one suitable elevator available for actual passenger requests where operationally possible."
-        # If all elevators in the system are currently idle/eligible, limit total predictive assignments
-        # to at most (num_elevators - 1), so at least 1 remains completely free.
-        max_total_predictive = max(1, num_elevators - 1)
-        current_assigned_count = len(self.assigned_elevators)
-        allowed_new_dispatches = max(0, max_total_predictive - current_assigned_count)
-
-        if not candidates or allowed_new_dispatches <= 0:
-            if any(self.assigned_elevators):
-                en_route_str = ", ".join(f"Lift {e + 1} -> F{tgt}" for e, tgt in sorted(self.assigned_elevators.items()))
-                self.status_reason = f"Active: Predictive repositioning in progress ({en_route_str})"
-            else:
-                self.status_reason = "Active: All predicted demand adequately covered by stationed elevators"
-            self.last_decision_log = self.status_reason
-            self._record_diagnostic(
-                trigger_event=trigger_event,
-                congestion_t5=congestion_t5,
-                floor_demand_t5=floor_demand_t5,
-                unmet_demands=unmet_demands,
-                eligible_elevators=eligible_elevators,
-                existing_assignments=dict(self.assigned_elevators),
-                proposed_actions=[],
-                allocation_changed=False,
-                reason=self.status_reason,
-            )
-            return True, self.status_reason, []
-
-        # ── 10. Demand-Aware Allocation Loop ──────────────────────────────────
-        dispatched_actions: List[dict] = []
-        available_candidates = list(candidates)
-
-        while available_candidates and len(dispatched_actions) < allowed_new_dispatches:
-            # Find floor with the highest unmet demand
-            best_floor = None
-            highest_unmet = -1.0
-            for f in range(1, floors_count + 1):
-                u = unmet_demands[f]
-                if u > highest_unmet:
-                    highest_unmet = u
-                    best_floor = f
-
-            # Stop if highest unmet demand is below threshold (no movement needed)
-            if best_floor is None or highest_unmet < self.min_demand_threshold:
+        candidates = [e for e in eligible_elevators if e not in preserved_elevators]
+        # Compare incremental destination coverage with coverage lost at origin.
+        # A small movement penalty avoids chasing near-identical forecasts.
+        dispatched_actions = []
+        while candidates:
+            best = None
+            for e in candidates:
+                origin = env.elevator_positions[e]
+                origin_dem = max(0.0, float(floor_demand_t5[origin-1])) if 1 <= origin <= floors_count else 0.0
+                origin_count = sum(env.elevator_positions[x] == origin and x not in self.assigned_elevators for x in eligible_elevators)
+                origin_count += sum(t == origin and x in eligible_elevators for x,t in self.assigned_elevators.items())
+                loss = min(origin_dem, origin_count * capacity) - min(origin_dem, max(0, origin_count-1)*capacity)
+                for f, unmet in unmet_demands.items():
+                    if f == origin or unmet < self.min_demand_threshold:
+                        continue
+                    gain = min(capacity, unmet) - loss
+                    if now < self.cooldown_expiry.get(e, 0.0) and gain < 2.0:
+                        continue
+                    score = gain - 0.05 * abs(origin-f)
+                    if score > 0.1 and (best is None or score > best[0]):
+                        best = (score, e, f, loss)
+            if best is None:
                 break
-
-            # Pick closest candidate elevator
-            best_e = min(
-                available_candidates,
-                key=lambda e: (abs(env.elevator_positions[e] - best_floor), e),
-            )
-            available_candidates.remove(best_e)
-
-            # If already at best_floor, it satisfies demand without movement
-            if env.elevator_positions[best_e] == best_floor:
-                unmet_demands[best_floor] = max(
-                    0.0, unmet_demands[best_floor] - self.service_capacity_per_elevator
-                )
-                self.stationed_elevators[best_e] = best_floor
-                continue
-
-            # Dispatch best_e to best_floor
-            self.assigned_elevators[best_e] = best_floor
-            env.assigned_stops[best_e] = [best_floor]
-            env.committed_targets[best_e] = best_floor
-            reason = (
-                f"Predictive positioning: F{best_floor} highest unmet demand "
-                f"({highest_unmet:.2f} reqs, forecast={floor_demand_t5[best_floor - 1]:.2f}) [Trigger: {trigger_event}]"
-            )
-            self.assigned_reasons[best_e] = reason
-
-            action_dict = {
-                "elevator_id": best_e,
-                "target_floor": best_floor,
-                "reason": reason,
-                "pred_demand": floor_demand_t5[best_floor - 1],
-                "unmet_demand": highest_unmet,
-                "trigger_event": trigger_event,
-            }
-            env.last_action = action_dict
-            dispatched_actions.append(action_dict)
-
-            # Update unmet demand for best_floor
-            unmet_demands[best_floor] = max(
-                0.0, unmet_demands[best_floor] - self.service_capacity_per_elevator
-            )
+            _, e, f, loss = best
+            candidates.remove(e)
+            origin = env.elevator_positions[e]
+            unmet = unmet_demands[f]
+            if origin in unmet_demands:
+                unmet_demands[origin] += loss
+            unmet_demands[f] = max(0.0, unmet-capacity)
+            self.assigned_elevators[e] = f
+            self.stationed_elevators.pop(e, None)
+            env.assigned_stops[e] = [f]
+            env.committed_targets[e] = f
+            reason = f"Predictive positioning: F{f} unmet demand {unmet:.2f} [Trigger: {trigger_event}]"
+            self.assigned_reasons[e] = reason
+            action = {"elevator_id": e, "target_floor": f, "reason": reason,
+                      "pred_demand": floor_demand_t5[f-1], "unmet_demand": unmet,
+                      "trigger_event": trigger_event}
+            env.last_action = action
+            dispatched_actions.append(action)
 
         # ── 11. Final Status & Diagnostic Logging ────────────────────────────
         if dispatched_actions:
@@ -557,7 +501,9 @@ class PredictivePositioner:
             )
             self.status_reason = f"Active: In transit ({en_route_str})"
         else:
-            self.status_reason = "Active: All predicted demand adequately covered by stationed elevators"
+            self.status_reason = ("Active: No beneficial idle relocation; uncovered demand remains"
+                                  if any(u >= self.min_demand_threshold for u in unmet_demands.values())
+                                  else "Active: No material unmet demand")
 
         self.last_decision_log = self.status_reason
         self._record_diagnostic(

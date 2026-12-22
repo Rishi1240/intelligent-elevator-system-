@@ -7,6 +7,8 @@ import os
 import sys
 import time
 import datetime
+import math
+import threading
 from collections import deque
 
 from flask import Flask, jsonify, request
@@ -32,6 +34,15 @@ from backend.predictive_positioner import PredictivePositioner
 app = Flask(__name__)
 # Enable CORS for React frontend (Vite port 5173 and CRA port 3000)
 CORS(app, resources={r"/api/*": {"origins": "*"}})
+# Serialize access to shared simulator state across concurrent HTTP requests.
+_STATE_LOCK = threading.RLock()
+@app.before_request
+def _lock_state():
+    _STATE_LOCK.acquire()
+@app.teardown_request
+def _unlock_state(error):
+    _STATE_LOCK.release()
+
 
 # Global system state
 sim_clock = SimClock(deterministic=False)
@@ -57,6 +68,7 @@ batch_dispatcher.set_emergency_dispatcher(emergency_dispatcher)
 # Buffer to maintain sliding window of feature records for LSTM inference (seq_len = 10)
 FEATURE_BUFFER = deque(maxlen=10)
 IS_RUNNING = False
+_LAST_MOTION_TICK = 0.0
 TOTAL_DISPATCHED = 0
 _LATEST_DISPATCH_EVENTS = []
 _LATEST_EMG_EVENTS = []
@@ -100,66 +112,19 @@ def build_current_feature_vector(state_dict, dt: datetime.datetime | None = None
     return vector
 
 
+
 def update_feature_buffer(state_dict):
-    """Pushes latest feature vector into the sliding window buffer."""
-    vec = build_current_feature_vector(state_dict)
-    FEATURE_BUFFER.append(vec)
+    """Maintain minute-spaced LSTM feature history."""
+    # Calendar-only forecast: reconstruct exact minute spacing even after clock jumps.
+    seed_feature_buffer(sim_clock.get_calendar_datetime(), state_dict)
 
 
-def seed_feature_buffer(base_dt: datetime.datetime, state_dict: dict | None = None):
-    """
-    Seeds FEATURE_BUFFER with 10 sequential, chronological frames ending at base_dt
-    (t - 9m, t - 8m, ..., t), reflecting realistic time-of-day traffic patterns.
-    Avoids duplicate static frames so the LSTM receives valid temporal sequences.
-    """
+def seed_feature_buffer(base_dt, state_dict=None):
+    """Calendar history is known exactly; never invent historical passengers."""
     FEATURE_BUFFER.clear()
     for step_back in range(9, -1, -1):
         ts = base_dt - datetime.timedelta(minutes=step_back)
-        h = ts.hour
-        m = ts.minute
-        dow = ts.weekday()
-
-        # Build realistic demand intensity for time of day
-        if 8 <= h < 10:
-            # Morning peak: heavy arrival at lobby (Floor 1)
-            base_total = 14 + (h - 8) * 6 + int(m / 15) * 2
-            lobby = int(base_total * 0.70)
-            f_demands = [lobby] + [max(0, (base_total - lobby) // 9)] * 9
-        elif 17 <= h < 20:
-            # Evening peak: departures down to lobby
-            base_total = 14 + int(m / 15) * 2
-            f_demands = [1] + [max(1, (base_total - 1) // 9)] * 9
-        elif 12 <= h < 14:
-            # Lunch rush: mid-level movement
-            base_total = 10 + int(m / 15)
-            f_demands = [2] * 10
-        elif h >= 22 or h < 6:
-            # Night: minimal activity
-            base_total = 0
-            f_demands = [0] * 10
-        else:
-            base_total = 4
-            f_demands = [1, 0, 1, 0, 0, 1, 0, 0, 1, 0]
-
-        if step_back == 0 and state_dict:
-            curr_demands = state_dict.get("floor_demand", f_demands)
-            total_req = state_dict.get("pending_requests", base_total)
-            elev_positions = state_dict.get("elevator_positions", [1, 1, 1])
-            elev_occs = state_dict.get("elevator_occupancy", [0, 0, 0])
-        else:
-            curr_demands = f_demands
-            total_req = base_total
-            elev_positions = [max(1, min(10, 1 + (step_back % 3))), 1, 1]
-            elev_occs = [0, 0, 0]
-
-        vec = [
-            h, m, dow,
-            *(curr_demands[:10] + [0] * max(0, 10 - len(curr_demands))),
-            total_req,
-            *(elev_positions[:3] + [1] * max(0, 3 - len(elev_positions))),
-            *(elev_occs[:3] + [0] * max(0, 3 - len(elev_occs)))
-        ]
-        FEATURE_BUFFER.append(vec)
+        FEATURE_BUFFER.append(build_current_feature_vector(state_dict or {}, ts))
 
 
 # Initial seed of feature buffer using authoritative starting clock time
@@ -172,7 +137,7 @@ predictive_positioner = PredictivePositioner(
     release_threshold=0.45,
     confirmation_cycles_required=2,
     min_demand_threshold=1.0,
-    service_capacity_per_elevator=4.0,
+    service_capacity_per_elevator=None,
     target_reposition_count=3,
     reposition_cooldown_secs=60.0,
     target_change_confirmation_cycles=2,
@@ -197,16 +162,18 @@ def initialize_models():
 
     saved_dir = os.path.join(CURRENT_DIR, "saved_model")
     # Prefer .keras artifact (new format); fall back to legacy .h5 name for backward compat.
-    for weights_name in ("lstm_weights.keras", "lstm_weights.h5"):
+    for weights_name in ("calendar_lstm.keras",):
         weights_path = os.path.join(saved_dir, weights_name)
         if os.path.exists(weights_path):
             break
     else:
-        weights_path = os.path.join(saved_dir, "lstm_weights.keras")  # will not exist – fallback
+        weights_path = os.path.join(saved_dir, "calendar_lstm.keras")  # will not exist – fallback
 
-    scaler_path = os.path.join(saved_dir, "scaler.pkl")
+    scaler_path = os.path.join(saved_dir, "calendar_scaler.pkl")
     qtable_path = os.path.join(saved_dir, "q_table.pkl")
 
+    data_processor = DataProcessor(feature_columns=["hour", "minute", "day_of_week"])
+    lstm_model = LSTMModel(input_features=3)
     if os.path.exists(scaler_path):
         try:
             data_processor.load_scaler(scaler_path)
@@ -214,7 +181,7 @@ def initialize_models():
         except Exception as e:
             print(f"[Init] Warning: Could not load scaler: {e}")
 
-    if os.path.exists(weights_path):
+    if os.path.exists(weights_path) and data_processor.is_fitted and data_processor.scaler.n_features_in_ == 3:
         try:
             ok = lstm_model.load(weights_path)
             _LSTM_MODE = "loaded" if ok else "fallback"
@@ -300,8 +267,10 @@ def reset_system():
     global env, IS_RUNNING, _REPOSITION_COOLDOWN, _LAST_FLOOR_DEMAND_T5, _LATEST_DISPATCH_EVENTS, _LATEST_EMG_EVENTS, _LAST_REQUEST_CACHE
     global _LAST_PREDICTION_SIM_TIME, _LAST_PREDICTION_CALENDAR_ISO, _LAST_CONGESTION_T5
     global _DEMAND_SUSTAINED_COUNT, _LAST_PREPOSITION_FLOOR, _LAST_PREPOSITION_WALL_TIME
+    global _LAST_MOTION_TICK
     env.reset()
     sim_clock.reset()
+    _LAST_MOTION_TICK = sim_clock.now()
     batch_dispatcher.reset()
     emergency_dispatcher.reset()
     predictive_positioner.reset()
@@ -362,15 +331,17 @@ def _run_lstm_inference(state_dict: dict, force: bool = False):
 
     try:
         seq = list(FEATURE_BUFFER)
-        if len(seq) == 10:
+        if len(seq) == 10 and data_processor.is_fitted and lstm_model.is_loaded:
             if data_processor.is_fitted:
-                scaled_seq = data_processor.scale_single_sequence(seq)
+                scaled_seq = data_processor.scale_single_sequence([row[:3] for row in seq])
                 result = lstm_model.predict_full(scaled_seq)
             else:
-                result = lstm_model.predict_full(seq)
+                raise RuntimeError("Calendar scaler unavailable")
             _LSTM_MODE = result.get("model_mode", _LSTM_MODE)
             cong   = float(result["congestion_t5"])
             demand = list(result["floor_demand_t5"])
+            if not math.isfinite(cong) or len(demand) != 10 or not all(math.isfinite(v) for v in demand):
+                raise ValueError("Invalid forecast")
             _LAST_CONGESTION_T5 = cong
             _LAST_FLOOR_DEMAND_T5 = demand
             _LAST_PREDICTION_SIM_TIME = cur_sim_time
@@ -382,6 +353,8 @@ def _run_lstm_inference(state_dict: dict, force: bool = False):
     # Heuristic fallback
     total_req = state_dict.get("pending_requests", 0)
     cong = min(1.0, max(0.05, total_req / 40.0))
+    _LSTM_MODE = "fallback"
+    _LAST_FLOOR_DEMAND_T5 = list(state_dict.get("floor_demand", [0] * 10))
     _LAST_CONGESTION_T5 = cong
     _LAST_PREDICTION_SIM_TIME = cur_sim_time
     _LAST_PREDICTION_CALENDAR_ISO = sim_clock.get_calendar_datetime().isoformat()
@@ -464,7 +437,7 @@ def reevaluate_predictive_positioning(trigger_event: str = "periodic"):
     - Clock advanced
     """
     global _LAST_CONGESTION_T5, _LAST_FLOOR_DEMAND_T5, _LATEST_DISPATCH_EVENTS
-    model_is_loaded = bool(lstm_model.is_loaded or lstm_model.model is not None or _LSTM_MODE == "loaded")
+    model_is_loaded = bool(lstm_model.is_loaded and data_processor.is_fitted and _LSTM_MODE == "loaded" and env.num_floors == 10)
     locked_lifts = emergency_dispatcher.get_locked_elevator_ids()
 
     activated, reason, pos_actions = predictive_positioner.evaluate(
@@ -475,6 +448,7 @@ def reevaluate_predictive_positioning(trigger_event: str = "periodic"):
         current_time=time.monotonic(),
         model_loaded=model_is_loaded,
         trigger_event=trigger_event,
+        prediction_id=_LAST_PREDICTION_CALENDAR_ISO,
     )
     if pos_actions:
         for pa in pos_actions:
@@ -607,8 +581,7 @@ def add_passenger_request():
     Receives passenger request: {src_floor: int, dst_floor: int}
     Queues request into the 2-second batching window.
     Does NOT immediately dispatch; the batch window handles dispatch.
-    A lightweight step is still run to advance active elevators and
-    flush any window that has already expired.
+    Never advances physical motion. Compatible dwelling cars may board immediately.
     """
     data = request.get_json() or {}
     src_floor = data.get("src_floor", 1)
@@ -641,24 +614,38 @@ def add_passenger_request():
 
     # Enqueue into batch window (opens window if not already open)
     new_req = env.pending_requests[-1]
-    batch_dispatcher.enqueue(new_req)
-    summon_msg = f"[SUMMON] Received passenger summon F{src_floor} → F{dst_floor} (Req #{new_req['id']} queued in 2s batch window)"
+    # An open, compatible car can accept a new passenger without waiting for
+    # another batch window. Do not extend the existing door timer.
+    locked = emergency_dispatcher.get_locked_elevator_ids()
+    joined = False
+    for e in range(env.num_elevators):
+        target = env.committed_targets[e]
+        if (e not in locked and env.elevator_positions[e] == new_req["src"]
+                and env.dwell_remaining[e] > 0
+                and len(env.elevator_passengers[e]) < env.capacity
+                and (target is None or (target-new_req["src"])*(new_req["dst"]-new_req["src"]) > 0)
+                and env.can_accommodate(e, new_req)):
+            predictive_positioner.cancel_assignment(e)
+            env.assign_request(new_req, e)
+            joined = True
+            break
+    if not joined:
+        batch_dispatcher.enqueue(new_req)
+    disposition = f"boarded Lift {e+1} during dwell" if joined else "queued in 2s batch window"
+    summon_msg = f"[SUMMON] F{src_floor} → F{dst_floor} (Req #{new_req['id']} {disposition})"
     _LATEST_DISPATCH_EVENTS.append(summon_msg)
     print(
         f"[Request] Received F{src_floor}->F{dst_floor} (Req #{new_req['id']})  "
         f"batch_status={batch_dispatcher.get_status()}"
     )
 
-    # Still run a step to advance any already-moving elevators and to check
-    # whether a previously-opened window has now expired.
-    next_state, reward, info, _ = run_rl_dispatch_step()
+    # Request submission never advances physical movement.
+    reward, info = 0.0, {}
 
     return jsonify({
         "status": "success",
         "message": (
-            f"Request F{src_floor}->F{dst_floor} queued – "
-            f"batching window active, dispatch in ~"
-            f"{batch_dispatcher.get_status().get('countdown_ms', 0) // 1000}s"
+            f"Request F{src_floor}->F{dst_floor}: {disposition}"
         ),
         "reward": reward,
         "info": info,
@@ -672,6 +659,13 @@ def step_simulation():
     Returns status='idle' when no passenger requests are being served
     (even if predictive repositioning is happening internally).
     """
+    global _LAST_MOTION_TICK
+    now = sim_clock.now()
+    if now < _LAST_MOTION_TICK:
+        _LAST_MOTION_TICK = now
+    if not IS_RUNNING or not sim_clock.is_running or now - _LAST_MOTION_TICK < 1.0:
+        return jsonify({"status": "idle", "reward": 0.0, "info": {}, "state": get_system_state_dict()})
+    _LAST_MOTION_TICK = now
     next_state, reward, info, has_passenger_work = run_rl_dispatch_step()
     if next_state is None or not has_passenger_work:
         # Pure idle OR only predictive repositioning – report as idle to callers
@@ -820,7 +814,11 @@ def set_clock():
     if mode_str:
         sim_clock.set_mode(mode_str)
 
+    global _LAST_MOTION_TICK
     new_base = sim_clock.set_custom_time(date_str=date_str, time_str=time_str)
+    _LAST_MOTION_TICK = sim_clock.now()
+    predictive_positioner.consecutive_high_count = 0
+    predictive_positioner._last_prediction_id = None
 
     # Re-seed historical buffer with 10 sequential chronological timesteps ending at new_base
     cur_state = env.get_state()
@@ -1030,8 +1028,10 @@ def predict_congestion():
         return jsonify({"error": "sequence must contain 10 timesteps"}), 400
 
     try:
+        if not lstm_model.is_loaded or not data_processor.is_fitted:
+            return jsonify({"error": "Train calendar LSTM first"}), 503
         if data_processor.is_fitted:
-            scaled_seq = data_processor.scale_single_sequence(sequence)
+            scaled_seq = data_processor.scale_single_sequence([row[:3] for row in sequence])
             pred = lstm_model.predict(scaled_seq)
         else:
             pred = lstm_model.predict(sequence)
@@ -1052,8 +1052,10 @@ def predict_full_endpoint():
 
     if sequence and len(sequence) == 10:
         try:
+            if not lstm_model.is_loaded or not data_processor.is_fitted:
+                return jsonify({"error": "Train calendar LSTM first"}), 503
             if data_processor.is_fitted:
-                scaled_seq = data_processor.scale_single_sequence(sequence)
+                scaled_seq = data_processor.scale_single_sequence([row[:3] for row in sequence])
                 result = lstm_model.predict_full(scaled_seq)
             else:
                 result = lstm_model.predict_full(sequence)

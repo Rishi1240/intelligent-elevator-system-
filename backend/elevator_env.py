@@ -561,7 +561,7 @@ class ElevatorEnvironment:
             costs[e] = self.calculate_insertion_cost(e, req)
 
         if not costs:
-            eligible_elevators = [0]
+            eligible_elevators = []
         else:
             min_c = min(costs.values())
             eligible_elevators = [e for e, c in costs.items() if c <= min_c + 3.0]
@@ -586,6 +586,8 @@ class ElevatorEnvironment:
         If elevator is already at the pickup floor, boards immediately.
         Otherwise, inserts the request into elevator's ordered stops.
         """
+        if not any(r is req for r in self.pending_requests) or req.get("assigned_to") is not None:
+            return
         req["assigned_to"] = elevator_id
         curr_pos = self.elevator_positions[elevator_id]
         src = req["src"]
@@ -593,6 +595,8 @@ class ElevatorEnvironment:
 
         if curr_pos == src and len(self.elevator_passengers[elevator_id]) < self.capacity:
             self.elevator_passengers[elevator_id].append(dst)
+            if self.dwell_remaining[elevator_id] <= 0:
+                self.dwell_remaining[elevator_id] = self.dwell_window_secs
             if req in self.pending_requests:
                 self.pending_requests.remove(req)
 
@@ -662,7 +666,7 @@ class ElevatorEnvironment:
             is_assigned_to_e = (assigned_to == e)
             is_unassigned = (assigned_to is None)
 
-            if not (is_assigned_to_e or is_unassigned):
+            if not is_assigned_to_e:
                 remaining_pending.append(req)
                 continue
 
@@ -783,6 +787,9 @@ class ElevatorEnvironment:
             total_picked_up += picked
             if picked > 0:
                 self._recompute_route(e)
+                if self.dwell_window_secs > 0:
+                    self.dwell_remaining[e] = self.dwell_window_secs
+                    continue
 
             t_floor = self.committed_targets[e]
             if t_floor is None:

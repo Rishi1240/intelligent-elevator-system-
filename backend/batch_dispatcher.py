@@ -139,7 +139,9 @@ class RequestBatchDispatcher:
         Core batching logic: groups requests, assigns lifts, returns actions.
         Must be called with self._lock already held.
         """
-        requests = [r for r in self._batch if r["id"] not in self._dispatched_ids]
+        requests = [r for r in self._batch if r["id"] not in self._dispatched_ids
+                    and r.get("assigned_to") is None
+                    and any(p is r for p in self._env.pending_requests)]
         self._batch.clear()
         self._window_start = None
 

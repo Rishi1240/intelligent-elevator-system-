@@ -69,9 +69,11 @@ class DataProcessor:
 
     # ── preprocessing ────────────────────────────────────────────────────────
 
-    def preprocess(self, df: pd.DataFrame):
+    def preprocess(self, df: pd.DataFrame, fit_train_frac: float | None = None):
         """
         Fits StandardScaler on FEATURE_COLUMNS and returns scaled X and targets y.
+        If fit_train_frac is provided (e.g. 0.70), fits the scaler STRICTLY on the first
+        fit_train_frac fraction of rows to prevent validation/test data leakage.
 
         Supports both the new multi-target schema (training_data_future_5min.csv)
         and the legacy single-target schema (training_data.csv).
@@ -88,7 +90,12 @@ class DataProcessor:
             self.feature_columns = avail
 
         X_raw = df[self.feature_columns].values.astype(np.float32)
-        X_scaled = self.scaler.fit_transform(X_raw).astype(np.float32)
+        if fit_train_frac is not None and 0.0 < fit_train_frac < 1.0:
+            n_train = int(len(X_raw) * fit_train_frac)
+            self.scaler.fit(X_raw[:n_train])
+            X_scaled = self.scaler.transform(X_raw).astype(np.float32)
+        else:
+            X_scaled = self.scaler.fit_transform(X_raw).astype(np.float32)
         self.is_fitted = True
 
         # ── congestion target ────────────────────────────────────────────────
@@ -108,6 +115,10 @@ class DataProcessor:
             y_demand = None
 
         return X_scaled, y_cong, y_demand
+
+    def preprocess_leak_free(self, df: pd.DataFrame, train_frac: float = 0.70):
+        """Convenience method for strictly fitting scaler on the training partition only."""
+        return self.preprocess(df, fit_train_frac=train_frac)
 
     # ── sequence generation ──────────────────────────────────────────────────
 
